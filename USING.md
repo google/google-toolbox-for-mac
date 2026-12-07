@@ -5,23 +5,6 @@ for writing code for Apple platforms.
 
 ## Adding the Library to a Project
 
-### CocoaPods
-
-**NOTE***: CocoaPods is spinning down in 2026,
-[announcement](https://blog.cocoapods.org/CocoaPods-Specs-Repo/), so it is in
-your interest to move to Swift Package Manager (SwiftPM) before then.
-
-If you are building from CocoaPods, just use the pod provided, `GoogleToolboxForMac`.
-
-The podspec provides subspecs so you can depend on exactly what parts of GTM you want
-to used.
-
-For example, if you want to use the _GeometryUtils_, you'd just need to add:
-
-```
-pod 'GoogleToolboxForMac/GeometryUtils'
-```
-
 ### Bazel
 
 GTM can be consumed via Bazel, to do so add the following to your `WORKSPACE` file:

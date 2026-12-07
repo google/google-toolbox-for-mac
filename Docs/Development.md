@@ -103,19 +103,3 @@ To update the version number and push a release:
     _Generate release notes_ button in the toolbar is a good starting point and
     just updating as need for more/less detail (dropping comments about CI,
     updating the version number, etc.).
-
-1.  Publish the CocoaPod.
-
-    1.  Do a final sanity check on the podspec file:
-
-        ```sh
-        $ pod spec lint GoogleToolboxForMac.podspec
-        ```
-
-        If you used the update script above, this should pass without problems.
-
-    1.  Publish the pod:
-
-        ```sh
-        $ pod trunk push GoogleToolboxForMac.podspec
-        ```
