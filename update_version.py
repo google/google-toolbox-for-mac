@@ -20,7 +20,6 @@ import re
 import sys
 
 _PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
-_PODSPEC_PATH = os.path.join(_PROJECT_ROOT, 'GoogleToolboxForMac.podspec')
 _MODULE_bazel_PATH = os.path.join(_PROJECT_ROOT, 'MODULE.bazel')
 
 
@@ -33,14 +32,6 @@ def main(args):
   if len(ver_str.split('.')) != 3:
     sys.stderr.write('Version should always be three segments.\n')
     sys.exit(1)
-
-  # podspec
-  pod_content = open(_PODSPEC_PATH).read()
-  pod_content = re.sub(r'version          = \'\d+\.\d+\.\d+\'',
-                       'version          = \'%s\'' % (ver_str,),
-                       pod_content)
-  assert ver_str in pod_content
-  open(_PODSPEC_PATH, 'w').write(pod_content)
 
   # Module.bazel
   module_content = open(_MODULE_bazel_PATH).read()
