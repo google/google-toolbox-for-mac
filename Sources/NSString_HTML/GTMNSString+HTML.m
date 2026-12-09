@@ -17,7 +17,11 @@
 //  the License.
 //
 
+#include <dispatch/dispatch.h>
+#include <limits.h>
+#include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 
 #import "GTMDefines.h"
 #import "GTMNSString+HTML.h"
@@ -446,6 +450,206 @@ static NSString *StringByEscapingHTMLUsingTable(NSString *src,
   return finalString;
 }
 
+// Min/max lengths of valid HTML character references we decode:
+//   min 4: "&lt;", "&#1;"
+//   max 10: "&thetasym;", "&#x10FFFF;", "&#1114111;"
+enum {
+  kMinHTMLEntityLength = 4,
+  kMaxHTMLEntityLength = 10,
+  kUnescapeOutputBatchSize = 512,
+};
+
+typedef struct {
+  char escapeSequence[kMaxHTMLEntityLength + 1];  // NUL-terminated pure ASCII.
+  unichar uchar;
+} HTMLNamedEscapeEntry;
+
+static int NamedEscapeEntryCompare(const void *lhsVoid, const void *rhsVoid) {
+  const HTMLNamedEscapeEntry *lhs = (const HTMLNamedEscapeEntry *)lhsVoid;
+  const HTMLNamedEscapeEntry *rhs = (const HTMLNamedEscapeEntry *)rhsVoid;
+  return strcmp(lhs->escapeSequence, rhs->escapeSequence);
+}
+
+// Lazily builds a copy of gAsciiHTMLEscapeMap sorted by escapeSequence for
+// binary search during unescaping, keeping gAsciiHTMLEscapeMap as the single
+// source of truth.
+static const HTMLNamedEscapeEntry *SortedNamedEscapeTable(size_t *outCount) {
+  enum { kCount = sizeof(gAsciiHTMLEscapeMap) / sizeof(HTMLEscapeMap) };
+  static HTMLNamedEscapeEntry gSortedNamedEscapes[kCount];
+  static dispatch_once_t onceToken;
+  dispatch_once(&onceToken, ^{
+    for (size_t i = 0; i < kCount; ++i) {
+      NSString *seq = gAsciiHTMLEscapeMap[i].escapeSequence;
+      Boolean ok = CFStringGetCString((__bridge CFStringRef)seq,
+                                      gSortedNamedEscapes[i].escapeSequence,
+                                      sizeof(gSortedNamedEscapes[i].escapeSequence),
+                                      kCFStringEncodingASCII);
+      _GTMDevAssert(ok, @"Escape sequence must be <= %d ASCII chars: %@",
+                    kMaxHTMLEntityLength, seq);
+      GTM_UNUSED(ok);
+#if !defined(NS_BLOCK_ASSERTIONS)
+      size_t seqLen = strlen(gSortedNamedEscapes[i].escapeSequence);
+      _GTMDevAssert(seqLen >= kMinHTMLEntityLength && seqLen <= kMaxHTMLEntityLength,
+                    @"Escape sequence length %zu out of [%d, %d]: %@",
+                    seqLen, kMinHTMLEntityLength, kMaxHTMLEntityLength, seq);
+      _GTMDevAssert(gSortedNamedEscapes[i].escapeSequence[0] == '&' &&
+                    gSortedNamedEscapes[i].escapeSequence[seqLen - 1] == ';',
+                    @"Escape sequence must start with '&' and end with ';': %@", seq);
+      if (i > 0) {
+        _GTMDevAssert(gAsciiHTMLEscapeMap[i - 1].uchar < gAsciiHTMLEscapeMap[i].uchar,
+                      @"gAsciiHTMLEscapeMap must be strictly sorted by uchar at index %zu", i);
+      }
+#endif
+      gSortedNamedEscapes[i].uchar = gAsciiHTMLEscapeMap[i].uchar;
+    }
+    qsort(gSortedNamedEscapes, kCount, sizeof(HTMLNamedEscapeEntry), NamedEscapeEntryCompare);
+#if !defined(NS_BLOCK_ASSERTIONS)
+    for (size_t i = 1; i < kCount; ++i) {
+      _GTMDevAssert(strcmp(gSortedNamedEscapes[i - 1].escapeSequence,
+                           gSortedNamedEscapes[i].escapeSequence) < 0,
+                    @"gSortedNamedEscapes must be strictly sorted/unique at index %zu: %s vs %s",
+                    i,
+                    gSortedNamedEscapes[i - 1].escapeSequence,
+                    gSortedNamedEscapes[i].escapeSequence);
+    }
+#endif
+  });
+  *outCount = kCount;
+  return gSortedNamedEscapes;
+}
+
+// Decodes a candidate HTML entity in |entity[0..length-1]| where
+// entity[0] == '&', entity[length - 1] == ';', and
+// kMinHTMLEntityLength <= length <= kMaxHTMLEntityLength.
+// Returns YES and writes 1 or 2 UTF-16 code units to |outChars| on success.
+static BOOL DecodeHTMLEntity(const unichar *entity,
+                             NSUInteger length,
+                             unichar outChars[2],
+                             NSUInteger *outLength) {
+  if (entity[1] == '#') {
+    uint32_t value = 0;
+    if (entity[2] == 'x' || entity[2] == 'X') {
+      // Hex escape sequences: &#xa3; (at most 6 hex digits since length <= 10).
+      if (length <= 4) {
+        return NO;
+      }
+      for (NSUInteger i = 3; i < length - 1; ++i) {
+        unichar c = entity[i];
+        uint32_t digit;
+        if (c >= '0' && c <= '9') {
+          digit = (uint32_t)(c - '0');
+        } else if (c >= 'a' && c <= 'f') {
+          digit = (uint32_t)(c - 'a' + 10);
+        } else if (c >= 'A' && c <= 'F') {
+          digit = (uint32_t)(c - 'A' + 10);
+        } else {
+          return NO;
+        }
+        value = (value << 4) | digit;
+      }
+    } else {
+      // Decimal escape sequences: &#123; (at most 7 decimal digits since length <= 10).
+      for (NSUInteger i = 2; i < length - 1; ++i) {
+        unichar c = entity[i];
+        if (c < '0' || c > '9') {
+          return NO;
+        }
+        value = value * 10 + (uint32_t)(c - '0');
+      }
+    }
+    if (value == 0) {
+      return NO;
+    }
+    if (value < USHRT_MAX) {
+      outChars[0] = (unichar)value;
+      *outLength = 1;
+      return YES;
+    } else if (value >= 0x10000 && value <= 0x10FFFF) {
+      // Code points in Unicode supplementary planes.
+      uint32_t subtractedValue = value - 0x10000;
+      outChars[0] = (unichar)(0xD800 + (subtractedValue >> 10));
+      outChars[1] = (unichar)(0xDC00 + (subtractedValue & 0x3FF));
+      *outLength = 2;
+      return YES;
+    }
+    return NO;
+  }
+
+  // Named character references (all entries in gAsciiHTMLEscapeMap are pure ASCII).
+  char key[kMaxHTMLEntityLength + 1];
+  for (NSUInteger i = 0; i < length; ++i) {
+    if (entity[i] > 127) {
+      return NO;
+    }
+    key[i] = (char)entity[i];
+  }
+  key[length] = '\0';
+
+  size_t tableCount = 0;
+  const HTMLNamedEscapeEntry *table = SortedNamedEscapeTable(&tableCount);
+  size_t low = 0;
+  size_t high = tableCount;
+  while (low < high) {
+    size_t mid = low + (high - low) / 2;
+    int cmp = strcmp(key, table[mid].escapeSequence);
+    if (cmp == 0) {
+      outChars[0] = table[mid].uchar;
+      *outLength = 1;
+      return YES;
+    } else if (cmp < 0) {
+      high = mid;
+    } else {
+      low = mid + 1;
+    }
+  }
+  return NO;
+}
+
+static void FlushUnescapeOutputBuffer(NSMutableString *dst,
+                                      unichar *outBuf,
+                                      NSUInteger *outCount) {
+  if (*outCount > 0) {
+    CFStringAppendCharacters((__bridge CFMutableStringRef)dst, outBuf, (CFIndex)*outCount);
+    *outCount = 0;
+  }
+}
+
+static void AppendSourceSliceToOutput(NSMutableString *dst,
+                                      NSString *src,
+                                      unichar *outBuf,
+                                      NSUInteger *outCount,
+                                      NSUInteger start,
+                                      NSUInteger end) {
+  NSUInteger remaining = end - start;
+  if (remaining <= kUnescapeOutputBatchSize - *outCount) {
+    CFStringGetCharacters((__bridge CFStringRef)src,
+                          CFRangeMake((CFIndex)start, (CFIndex)remaining),
+                          outBuf + *outCount);
+    *outCount += remaining;
+    return;
+  }
+  FlushUnescapeOutputBuffer(dst, outBuf, outCount);
+  NSUInteger pos = start;
+  while (pos < end) {
+    NSUInteger chunkLen = end - pos;
+    if (chunkLen >= kUnescapeOutputBatchSize) {
+      CFStringGetCharacters((__bridge CFStringRef)src,
+                            CFRangeMake((CFIndex)pos, (CFIndex)kUnescapeOutputBatchSize),
+                            outBuf);
+      CFStringAppendCharacters((__bridge CFMutableStringRef)dst,
+                               outBuf,
+                               (CFIndex)kUnescapeOutputBatchSize);
+      pos += kUnescapeOutputBatchSize;
+    } else {
+      CFStringGetCharacters((__bridge CFStringRef)src,
+                            CFRangeMake((CFIndex)pos, (CFIndex)chunkLen),
+                            outBuf);
+      *outCount = chunkLen;
+      pos += chunkLen;
+    }
+  }
+}
+
 @implementation NSString (GTMNSStringHTMLAdditions)
 
 - (NSString *)gtm_stringByEscapingForHTML {
@@ -463,89 +667,93 @@ static NSString *StringByEscapingHTMLUsingTable(NSString *src,
 } // gtm_stringByEscapingAsciiHTML
 
 - (NSString *)gtm_stringByUnescapingFromHTML {
-  NSRange range = NSMakeRange(0, [self length]);
-  NSRange subrange = [self rangeOfString:@"&" options:NSBackwardsSearch range:range];
+  NSUInteger selfLength = [self length];
+  NSRange firstAmp = [self rangeOfString:@"&"
+                                 options:NSLiteralSearch
+                                   range:NSMakeRange(0, selfLength)];
+  // If no ampersands, we've got a quick way out.
+  if (firstAmp.length == 0) {
+    return self;
+  }
 
-  // if no ampersands, we've got a quick way out
-  if (subrange.length == 0) return self;
-  NSMutableString *finalString = [NSMutableString stringWithString:self];
-  do {
-    NSRange semiColonRange = NSMakeRange(subrange.location, NSMaxRange(range) - subrange.location);
-    semiColonRange = [self rangeOfString:@";" options:0 range:semiColonRange];
-    range = NSMakeRange(0, subrange.location);
-    // if we don't find a semicolon in the range, we don't have a sequence
-    if (semiColonRange.location == NSNotFound) {
+  CFStringInlineBuffer inlineBuf;
+  CFStringInitInlineBuffer((__bridge CFStringRef)self,
+                           &inlineBuf,
+                           CFRangeMake(0, (CFIndex)selfLength));
+
+  NSMutableString *finalString = nil;
+  unichar outBuf[kUnescapeOutputBatchSize];
+  NSUInteger outCount = 0;
+  NSUInteger runStart = 0;
+  NSUInteger i = firstAmp.location;
+
+  while (i < selfLength) {
+    if (CFStringGetCharacterFromInlineBuffer(&inlineBuf, (CFIndex)i) != '&') {
+      ++i;
       continue;
     }
-    NSRange escapeRange = NSMakeRange(subrange.location, semiColonRange.location - subrange.location + 1);
-    NSString *escapeString = [self substringWithRange:escapeRange];
-    NSUInteger length = [escapeString length];
-    // a squence must be longer than 3 (&lt;) and less than 11 (&thetasym;)
-    if (length > 3 && length < 11) {
-      if ([escapeString characterAtIndex:1] == '#') {
-        unichar char2 = [escapeString characterAtIndex:2];
-        if (char2 == 'x' || char2 == 'X') {
-          // Hex escape squences &#xa3;
-          NSString *hexSequence = [escapeString substringWithRange:NSMakeRange(3, length - 4)];
-          NSScanner *scanner = [NSScanner scannerWithString:hexSequence];
-          unsigned value;
-          if ([scanner scanHexInt:&value] &&
-              value > 0
-              && [scanner scanLocation] == length - 4) {
-            if (value < USHRT_MAX) {
-              unichar uchar = (unichar)value;
-              NSString *charString = [NSString stringWithCharacters:&uchar length:1];
-              [finalString replaceCharactersInRange:escapeRange withString:charString];
-            } else if (value >= 0x10000 && value <= 0x10FFFF) {
-              // code points in unicode supplementary planes
-              int subtractedValue = value - 0x10000;
-              unichar uchars[2];
-              uchars[0] = 0xD800 + (subtractedValue >> 10);
-              uchars[1] = 0xDC00 + (subtractedValue & 0x3FF);
-              NSString *charString = [NSString stringWithCharacters:uchars length:2];
-              if (charString) {
-                [finalString replaceCharactersInRange:escapeRange withString:charString];
-              }
-            }
-          }
-        } else {
-          // Decimal Sequences &#123;
-          NSString *numberSequence = [escapeString substringWithRange:NSMakeRange(2, length - 3)];
-          NSScanner *scanner = [NSScanner scannerWithString:numberSequence];
-          int value;
-          if ([scanner scanInt:&value] &&
-              value > 0
-              && [scanner scanLocation] == length - 3) {
-            if (value < USHRT_MAX) {
-              unichar uchar = (unichar)value;
-              NSString *charString = [NSString stringWithCharacters:&uchar length:1];
-              [finalString replaceCharactersInRange:escapeRange withString:charString];
-            } else if (value >= 0x10000 && value <= 0x10FFFF) {
-              // code points in unicode supplementary planes
-              int subtractedValue = value - 0x10000;
-              unichar uchars[2];
-              uchars[0] = 0xD800 + (subtractedValue >> 10);
-              uchars[1] = 0xDC00 + (subtractedValue & 0x3FF);
-              NSString *charString = [NSString stringWithCharacters:uchars length:2];
-              if (charString) {
-                [finalString replaceCharactersInRange:escapeRange withString:charString];
-              }
-            }
-          }
-        }
-      } else {
-        // "standard" sequences
-        for (unsigned i = 0; i < sizeof(gAsciiHTMLEscapeMap) / sizeof(HTMLEscapeMap); ++i) {
-          if ([escapeString isEqualToString:gAsciiHTMLEscapeMap[i].escapeSequence]) {
-            [finalString replaceCharactersInRange:escapeRange withString:[NSString stringWithCharacters:&gAsciiHTMLEscapeMap[i].uchar length:1]];
-            break;
-          }
-        }
+
+    // Look ahead up to kMaxHTMLEntityLength chars for ';' (stopping early if
+    // another '&' begins a new candidate sequence).
+    NSUInteger maxEnd = (selfLength - i < kMaxHTMLEntityLength)
+        ? selfLength
+        : (i + kMaxHTMLEntityLength);
+    unichar entityBuf[kMaxHTMLEntityLength];
+    entityBuf[0] = '&';
+    NSUInteger j = i + 1;
+    BOOL foundSemi = NO;
+    while (j < maxEnd) {
+      unichar c = CFStringGetCharacterFromInlineBuffer(&inlineBuf, (CFIndex)j);
+      if (c == '&') {
+        break;
       }
+      entityBuf[j - i] = c;
+      if (c == ';') {
+        foundSemi = YES;
+        break;
+      }
+      ++j;
     }
-  } while ((subrange = [self rangeOfString:@"&" options:NSBackwardsSearch range:range]).length != 0);
+
+    if (!foundSemi) {
+      // Every character in (i, j) was checked and was neither '&' nor ';'.
+      // Resume at j (which may be a new '&', maxEnd, or selfLength).
+      i = j;
+      continue;
+    }
+
+    NSUInteger entityLen = j - i + 1;
+    unichar decoded[2];
+    NSUInteger decodedLen = 0;
+    if (entityLen >= kMinHTMLEntityLength &&
+        DecodeHTMLEntity(entityBuf, entityLen, decoded, &decodedLen)) {
+      if (!finalString) {
+        finalString = [NSMutableString stringWithCapacity:selfLength];
+      }
+      if (i > runStart) {
+        AppendSourceSliceToOutput(finalString, self, outBuf, &outCount, runStart, i);
+      }
+      if (outCount + decodedLen > kUnescapeOutputBatchSize) {
+        FlushUnescapeOutputBuffer(finalString, outBuf, &outCount);
+      }
+      outBuf[outCount++] = decoded[0];
+      if (decodedLen == 2) {
+        outBuf[outCount++] = decoded[1];
+      }
+      runStart = j + 1;
+    }
+    i = j + 1;
+  }
+
+  if (!finalString) {
+    return self;
+  }
+  if (runStart < selfLength) {
+    AppendSourceSliceToOutput(finalString, self, outBuf, &outCount, runStart, selfLength);
+  }
+  FlushUnescapeOutputBuffer(finalString, outBuf, &outCount);
   return finalString;
-} // gtm_stringByUnescapingHTML
+} // gtm_stringByUnescapingFromHTML
 
 
 
