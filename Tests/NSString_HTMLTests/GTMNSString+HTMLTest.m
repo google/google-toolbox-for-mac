@@ -234,6 +234,123 @@
 
 } // testStringByUnescapingHTML
 
+- (void)testStringByUnescapingHTMLEdgeCases {
+  // Double-encoded entities must only unescape one level.
+  XCTAssertEqualObjects([@"&amp;lt;" gtm_stringByUnescapingFromHTML], @"&lt;");
+  XCTAssertEqualObjects([@"&amp;#65;" gtm_stringByUnescapingFromHTML], @"&#65;");
+
+  // Adjacent / nested / trailing ampersands.
+  XCTAssertEqualObjects([@"&&lt;" gtm_stringByUnescapingFromHTML], @"&<");
+  XCTAssertEqualObjects([@"&amp&lt;" gtm_stringByUnescapingFromHTML], @"&amp<");
+  XCTAssertEqualObjects([@"&&&" gtm_stringByUnescapingFromHTML], @"&&&");
+  XCTAssertEqualObjects([@"abc&" gtm_stringByUnescapingFromHTML], @"abc&");
+  XCTAssertEqualObjects([@"abc&lt;" gtm_stringByUnescapingFromHTML], @"abc<");
+  XCTAssertEqualObjects([@"&lt;abc" gtm_stringByUnescapingFromHTML], @"<abc");
+  XCTAssertEqualObjects([@"Tom & Jerry" gtm_stringByUnescapingFromHTML], @"Tom & Jerry");
+  XCTAssertEqualObjects([@"a=1&b=2&c=3" gtm_stringByUnescapingFromHTML], @"a=1&b=2&c=3");
+
+  // Length boundaries (min 4, max 10).
+  XCTAssertEqualObjects([@"&#;" gtm_stringByUnescapingFromHTML], @"&#;");
+  XCTAssertEqualObjects([@"&#x;" gtm_stringByUnescapingFromHTML], @"&#x;");
+  XCTAssertEqualObjects([@"&#X;" gtm_stringByUnescapingFromHTML], @"&#X;");
+  XCTAssertEqualObjects([@"&#1;" gtm_stringByUnescapingFromHTML], @"\x01");
+  XCTAssertEqualObjects([@"&#x1;" gtm_stringByUnescapingFromHTML], @"\x01");
+  XCTAssertEqualObjects([@"&#0000065;" gtm_stringByUnescapingFromHTML], @"A");
+  XCTAssertEqualObjects([@"&#x000041;" gtm_stringByUnescapingFromHTML], @"A");
+  XCTAssertEqualObjects([@"&#00000065;" gtm_stringByUnescapingFromHTML], @"&#00000065;");
+  XCTAssertEqualObjects([@"&#x0000041;" gtm_stringByUnescapingFromHTML], @"&#x0000041;");
+  XCTAssertEqualObjects([@"&aaaaaaaaa;" gtm_stringByUnescapingFromHTML], @"&aaaaaaaaa;");
+
+  // Numeric bounds: 0, negative, USHRT_MAX (0xFFFF), supplementary planes.
+  XCTAssertEqualObjects([@"&#0;" gtm_stringByUnescapingFromHTML], @"&#0;");
+  XCTAssertEqualObjects([@"&#x0;" gtm_stringByUnescapingFromHTML], @"&#x0;");
+  XCTAssertEqualObjects([@"&#-1;" gtm_stringByUnescapingFromHTML], @"&#-1;");
+  XCTAssertEqualObjects([@"&#x-1;" gtm_stringByUnescapingFromHTML], @"&#x-1;");
+  XCTAssertEqualObjects([@"&#65534;" gtm_stringByUnescapingFromHTML], @"\uFFFE");
+  XCTAssertEqualObjects([@"&#65535;" gtm_stringByUnescapingFromHTML], @"&#65535;");
+  XCTAssertEqualObjects([@"&#xFFFF;" gtm_stringByUnescapingFromHTML], @"&#xFFFF;");
+  XCTAssertEqualObjects([@"&#65536;" gtm_stringByUnescapingFromHTML], @"\U00010000");
+  XCTAssertEqualObjects([@"&#x10000;" gtm_stringByUnescapingFromHTML], @"\U00010000");
+  XCTAssertEqualObjects([@"&#1114111;" gtm_stringByUnescapingFromHTML], @"\U0010FFFF");
+  XCTAssertEqualObjects([@"&#x10FFFF;" gtm_stringByUnescapingFromHTML], @"\U0010FFFF");
+  XCTAssertEqualObjects([@"&#1114112;" gtm_stringByUnescapingFromHTML], @"&#1114112;");
+  XCTAssertEqualObjects([@"&#x110000;" gtm_stringByUnescapingFromHTML], @"&#x110000;");
+
+  // Strict numeric syntax (no leading whitespace, '+', or duplicate '0x').
+  XCTAssertEqualObjects([@"&# 65;" gtm_stringByUnescapingFromHTML], @"&# 65;");
+  XCTAssertEqualObjects([@"&#+65;" gtm_stringByUnescapingFromHTML], @"&#+65;");
+  XCTAssertEqualObjects([@"&#x 41;" gtm_stringByUnescapingFromHTML], @"&#x 41;");
+  XCTAssertEqualObjects([@"&#x0x41;" gtm_stringByUnescapingFromHTML], @"&#x0x41;");
+
+  // Literal matching: Greek question mark (U+037E) is not ';', and combining
+  // marks after ';' do not suppress decoding.
+  XCTAssertEqualObjects([@"&#65\u037E" gtm_stringByUnescapingFromHTML], @"&#65\u037E");
+  XCTAssertEqualObjects([@"&lt;\u0301" gtm_stringByUnescapingFromHTML], @"<\u0301");
+  XCTAssertEqualObjects([@"&amp;\u0301&lt;" gtm_stringByUnescapingFromHTML], @"&\u0301<");
+  XCTAssertEqualObjects([@"&é;" gtm_stringByUnescapingFromHTML], @"&é;");
+
+  // Literal runs crossing output batch boundaries (512 unichars).
+  NSString *run511 = [@"" stringByPaddingToLength:511 withString:@"a" startingAtIndex:0];
+  NSString *run512 = [@"" stringByPaddingToLength:512 withString:@"b" startingAtIndex:0];
+  NSString *run1200 = [@"" stringByPaddingToLength:1200 withString:@"c" startingAtIndex:0];
+  NSString *batchedInput = [NSString stringWithFormat:@"%@&#x1F600;%@&lt;%@&gt;%@",
+                                                      run511, run512, run1200, run511];
+  NSString *batchedExpected = [NSString stringWithFormat:@"%@\U0001F600%@<%@>%@",
+                                                         run511, run512, run1200, run511];
+  XCTAssertEqualObjects([batchedInput gtm_stringByUnescapingFromHTML], batchedExpected);
+}
+
+- (void)testStringByUnescapingHTMLLargeInputs {
+  // Regression tests for linear-time unescaping on large entity-dense inputs.
+  const NSUInteger kCount = 50000;
+
+  // Repeated &lt; (front of table, previously O(N^2)).
+  NSMutableString *manyLt = [NSMutableString stringWithCapacity:kCount * 4];
+  NSMutableString *expectedLt = [NSMutableString stringWithCapacity:kCount];
+  for (NSUInteger i = 0; i < kCount; ++i) {
+    [manyLt appendString:@"&lt;"];
+    [expectedLt appendString:@"<"];
+  }
+  XCTAssertEqualObjects([manyLt gtm_stringByUnescapingFromHTML], expectedLt);
+
+  // Repeated &diams; (last entry in gAsciiHTMLEscapeMap).
+  NSMutableString *manyDiams = [NSMutableString stringWithCapacity:kCount * 7];
+  unichar diamChar = 9830;
+  NSString *diamStr = [NSString stringWithCharacters:&diamChar length:1];
+  NSMutableString *expectedDiams = [NSMutableString stringWithCapacity:kCount];
+  for (NSUInteger i = 0; i < kCount; ++i) {
+    [manyDiams appendString:@"&diams;"];
+    [expectedDiams appendString:diamStr];
+  }
+  XCTAssertEqualObjects([manyDiams gtm_stringByUnescapingFromHTML], expectedDiams);
+
+  // Repeated unrecognized entities (misses all entries).
+  NSMutableString *manyUnknown = [NSMutableString stringWithCapacity:kCount * 6];
+  for (NSUInteger i = 0; i < kCount; ++i) {
+    [manyUnknown appendString:@"&zzzz;"];
+  }
+  XCTAssertEqualObjects([manyUnknown gtm_stringByUnescapingFromHTML], manyUnknown);
+
+  // Repeated supplementary-plane hex NCRs (2 unichars per entity).
+  NSMutableString *manyEmoji = [NSMutableString stringWithCapacity:kCount * 9];
+  NSMutableString *expectedEmoji = [NSMutableString stringWithCapacity:kCount * 2];
+  for (NSUInteger i = 0; i < kCount; ++i) {
+    [manyEmoji appendString:@"&#x1F600;"];
+    [expectedEmoji appendString:@"\U0001F600"];
+  }
+  XCTAssertEqualObjects([manyEmoji gtm_stringByUnescapingFromHTML], expectedEmoji);
+
+  // Entities at the front followed by a large literal tail.
+  NSString *tail = [@"" stringByPaddingToLength:100000 withString:@"x" startingAtIndex:0];
+  NSString *frontPlusTail = [manyLt stringByAppendingString:tail];
+  NSString *expectedFrontPlusTail = [expectedLt stringByAppendingString:tail];
+  XCTAssertEqualObjects([frontPlusTail gtm_stringByUnescapingFromHTML], expectedFrontPlusTail);
+
+  // One giant false entity (& followed by 100k chars and ;).
+  NSString *giantFalse = [NSString stringWithFormat:@"&%@;", tail];
+  XCTAssertEqualObjects([giantFalse gtm_stringByUnescapingFromHTML], giantFalse);
+}
+
 - (void)testStringRoundtrippingEscapedHTML {
   NSString *string = [NSString stringWithUTF8String:"This test ©™®๒०᠐٧"];
   XCTAssertEqualObjects(string,
